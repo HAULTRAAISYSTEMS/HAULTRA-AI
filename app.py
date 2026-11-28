@@ -2045,6 +2045,41 @@ def _can_flow_valid(action_lower, can_state):
     return True  # PR (either mode), dump run, or unrecognised — no constraint
 
 
+def _is_dump_first_delivery(s):
+    """True when this stop empties its can BEFORE it reaches the customer.
+
+    2026-11-28, reported from the dispatch screen: "sometimes the container is
+    full at the yard and need to go to the dump before deliverd".
+
+    A Delivery with a dump leg is always that job, and there is no competing
+    reading of it: you cannot deliver a full can and then dump it, because the
+    can is at the customer. So this is DERIVED, never stamped on the row --
+    nothing for anyone to set wrong, and it reaches stops that already exist
+    instead of only ones dispatched after the deploy. (Four separate heals
+    exist in this file because stamped fields do not reach today's route.)
+
+    Why a Delivery and not a YARD stop with a dump leg, which is the shape
+    #154 built for yard -> dump -> yard: _classify_service("YARD") is None, so
+    _build_invoice_lines_for_route raises no haul line and the customer never
+    gets billed for the delivery. The dump would bill; the delivery would
+    quietly not. A Delivery bills both.
+
+    Read by _cab_stop_legs (leg order), the cab workflow map (first button)
+    and dump_ticket's post-save branch (what happens after the ticket). One
+    helper for all three, so they cannot drift the way the yard-can sheet's
+    two action tests did.
+    """
+    try:
+        _act = (_row_get(s, "action") or "").lower()
+    except Exception:
+        return False
+    if "delivery" not in _act:
+        return False
+    _dump = (_row_get(s, "dump_location") or "").strip()
+    _dump_id = _row_get(s, "dump_site_id")
+    return bool(_dump or _dump_id)
+
+
 def _next_can_state(action_lower, can_state, yard_loads=False, leaves_can=False):
     """
     Simulate the truck can-state after completing a stop (including its dump run).
@@ -2403,9 +2438,19 @@ def compute_can_flow(conn, route_id, starts_with_can=False):
     # delivery, so it must not be fed to an intervening PR as swap stock, which
     # would set the wrong customer's can down and arrive at the delivery with
     # someone else's. Only an unclaimed yard can becomes swap stock.
+    # 2026-11-28: a PR or Swap can be promised a specific yard can too -- it
+    # brings that one to swap in. This only scanned Deliveries, so such a can
+    # stayed "swap stock" and an earlier PR could set it down at the wrong
+    # customer, arriving at the stop it was promised to with nothing.
     _claimed = set()
     for _s in stops:
-        if "delivery" in (_s["action"] or "").lower():
+        _al = (_s["action"] or "").lower()
+        _is_claimer = (
+            "delivery" in _al
+            or "pickup and return" in _al
+            or ("swap" in _al and "pull" not in _al)
+        )
+        if _is_claimer:
             _ac = (_row_get(_s, "assigned_can") or "").strip()
             if _ac:
                 _claimed.add(_ac)
@@ -19976,7 +20021,16 @@ def _cab_stop_legs(s, full_address, site_addr_by_id, dump_loc_by_name):
     _dump_id = s.get("dump_site_id") if "dump_site_id" in s.keys() else None
     if _dump_name or _dump_id:
         nm, addr = _resolve(_dump_id, _dump_name)
-        legs.append({"key": "dump", "label": "DUMP", "name": nm, "address": addr})
+        _dump_leg = {"key": "dump", "label": "DUMP", "name": nm, "address": addr}
+        # 2026-11-28: a full can out of the yard is emptied BEFORE it reaches
+        # the customer, so its dump leg goes in front of the primary. Built in
+        # this order rather than sorted afterwards, so every nav consumer --
+        # the address block, Copy Address, Navigate, LEG n OF m -- follows,
+        # exactly as the shop leg's position already does above.
+        if _is_dump_first_delivery(s):
+            legs.insert(0, _dump_leg)
+        else:
+            legs.append(_dump_leg)
 
     # After the dump when asked for, and also when the stop simply has no dump
     # leg -- "after the dump" on a plain Pull means "after the work here".
@@ -19999,6 +20053,15 @@ def _cab_stop_legs(s, full_address, site_addr_by_id, dump_loc_by_name):
     # An explicit tap on any leg chip persists active_leg and wins over this.
     _ds = (s.get("driver_status") or "") if "driver_status" in s.keys() else ""
     if want == "primary" and _ds == "going_to_dump" and any(l["key"] == "dump" for l in legs):
+        want = "dump"
+    # 2026-11-28: a full can out of the yard is dump-bound from the START, not
+    # only once he taps Go To Dump -- the dump is LEG 1. Without this, Navigate
+    # on a fresh stop points at the customer he must not visit yet, which is
+    # the whole mistake this feature exists to stop. An explicit leg tap still
+    # wins, and once the can is empty (need_box_in / box_in) the customer is
+    # correctly the destination again.
+    if (want == "primary" and _is_dump_first_delivery(s)
+            and _ds in ("", "pending") and any(l["key"] == "dump" for l in legs)):
         want = "dump"
     active = next((l for l in legs if l["key"] == want), legs[0])
     return legs, active
@@ -21436,6 +21499,16 @@ def driver_route_detail(route_id):
                 "arrived":   ("box_out",       "&#128230; Box Out &mdash; Remove Container", "btn-driver btn-driver-complete"),
                 "box_out":   ("going_to_dump", "&#128465;&#65039; Go To Dump",               "btn-driver btn-driver-dump"),
             }
+    elif _is_dump_first_delivery(_s):
+        # 2026-11-28: a full can out of the yard. The can is already on the
+        # truck, so there is no Box Out here and nothing to do at the customer
+        # until it is empty: dump first, then set it down. Without this branch
+        # a Delivery fell to the plain "Arrived at Stop" below and the cab
+        # pointed him at the customer with a loaded can.
+        wf_map = {
+            "pending":     ("going_to_dump", "&#128465;&#65039; Go To Dump &mdash; can is full", "btn-driver btn-driver-dump"),
+            "need_box_in": ("box_in",        "&#128230; Bin In &mdash; Place Empty Bin",         "btn-driver btn-driver-complete"),
+        }
     else:
         wf_map = {"pending": ("arrived", "&#128666; Arrived at Stop", "btn-driver btn-driver-complete")}
 
@@ -22222,6 +22295,17 @@ def driver_route_detail(route_id):
     # element. Keyed off arrived_at, which persists server-side — a force-quit
     # on site reopens in phase 2, not back at navigation.
     _arrived = bool((_s.get("arrived_at") or "").strip())
+    # 2026-11-28: this phase flag asks "is he still travelling to his first
+    # destination, or is he working?" -- and it answered that by looking for
+    # an arrived_at stamp, which only the "Arrived at Stop" button writes. A
+    # full can out of the yard never presses that button: its first action is
+    # Go To Dump. So the stamp stayed empty, the card stayed on the
+    # pre-arrival phase, and he would never have reached the dump ticket or
+    # the Bin In step. Judged by whether he has started, not by a timestamp
+    # belonging to a button this flow does not use.
+    if (not _arrived and _is_dump_first_delivery(_s)
+            and (driver_status or "pending") not in ("pending", "")):
+        _arrived = True
     _dis = "" if nav_has_addr else " is-disabled"
     _dis_aria = "false" if nav_has_addr else "true"
     _copy_dis = "" if nav_has_addr else " disabled"
@@ -22243,6 +22327,21 @@ def driver_route_detail(route_id):
         f'🏗️ Hook can #{e(_acan)} at yard</div>'
     ) if _acan else ""
     _arrive_action = url_for('stop_driver_action', stop_id=stop_id)
+    # 2026-11-28: what the pre-arrival card offers under Navigate. Normally
+    # "Arrived at Stop". For a full can out of the yard it is the workflow
+    # button instead -- Go To Dump -- because "arriving" at Seabreeze is not
+    # the next thing he does and the card used to offer nothing else. This
+    # phase body is the one the redesigned Cab View actually renders; the
+    # wf_map above only reaches the ARRIVED phase, so a workflow fix that
+    # stopped at wf_map would never have shown up on his screen.
+    _pre_arrival_action = (
+        workflow_btn_html if (_is_dump_first_delivery(_s) and workflow_btn_html) else
+        f"""<form method="POST" action="{_arrive_action}" class="inline" style="margin:0;">
+            <input type="hidden" name="_csrf_token" value="{_csrf}">
+            <input type="hidden" name="action" value="arrived">
+            <button type="submit" class="cab-neutral cab-arrived-btn" id="cab-arrived-btn">{icon('check')} Arrived at Stop</button>
+        </form>"""
+    )
     if is_yard_start:
         # No Navigate and no arrival step: he is in the truck, in the yard.
         # The address still shows (a second driver covering the route may not
@@ -22307,11 +22406,7 @@ def driver_route_detail(route_id):
         {_noaddr_html}
         <a class="cab-primary{_dis}" id="cab-nav-btn" href="{nav_google_web}"
            aria-disabled="{_dis_aria}" onclick="{_nav_onclick}">{icon('pin','ic ic-lg')} Navigate</a>
-        <form method="POST" action="{_arrive_action}" class="inline" style="margin:0;">
-            <input type="hidden" name="_csrf_token" value="{_csrf}">
-            <input type="hidden" name="action" value="arrived">
-            <button type="submit" class="cab-neutral cab-arrived-btn" id="cab-arrived-btn">{icon('check')} Arrived at Stop</button>
-        </form>
+        {_pre_arrival_action}
         {_msg_boss_html}
         """
 
@@ -31205,9 +31300,17 @@ def api_yard_inventory():
     """
     conn = get_db()
     try:
+        # 2026-11-28: 'full_at_yard' is in the yard too. Reported from the
+        # dispatch screen -- "sometimes the container is full at the yard and
+        # need to go to the dump before deliverd" -- and he could not pick it,
+        # because this asked for status='yard' and nothing else. The state had
+        # existed since the couldn't-dump work; only the Fleet page read it.
+        # NOT 'loaded_at_yard': despite the name that means on a truck right
+        # now, so offering it here would hand the boss a can that is gone.
         cans = conn.execute(
-            """SELECT id, label, size, notes FROM containers
-               WHERE company_id=? AND status='yard' ORDER BY label""",
+            """SELECT id, label, size, notes, status FROM containers
+               WHERE company_id=? AND status IN ('yard','full_at_yard')
+               ORDER BY label""",
             (cid(),)).fetchall()
         # Cans already promised to an open route's delivery stop.
         # 2026-10-24: notes-derived too — a Delivery whose notes say
@@ -31231,6 +31334,9 @@ def api_yard_inventory():
             pass
         out = [{"id": c["id"], "label": c["label"], "size": c["size"] or "",
                 "notes": c["notes"] or "", "source": "fleet",
+                # needs_dump lets the strip mark it and the sheet insist on a
+                # dump site: this can cannot go to a customer as it stands.
+                "needs_dump": (_row_get(c, "status") or "") == "full_at_yard",
                 "available": c["label"] not in taken}
                for c in cans]
         seen = {c["label"] for c in cans}
@@ -31314,9 +31420,12 @@ def api_yard_inventory():
                 if lab in seen:
                     continue
                 seen.add(lab)
+                # A bin inferred from a finished route: nobody said whether it
+                # came back loaded, so it is not claimed to need a dump. A Yard
+                # tap or the Fleet page is where that gets stated.
                 out.append({"id": None, "label": lab, "size": derived[lab]["size"],
                             "notes": "From " + derived[lab]["route_date"] + " route",
-                            "source": "route",
+                            "source": "route", "needs_dump": False,
                             "available": lab not in taken})
             # Cans out on an open Delivery (explicit or notes-derived) show
             # as taken, so the boss sees them in use instead of missing.
@@ -31326,7 +31435,7 @@ def api_yard_inventory():
                 seen.add(lab)
                 out.append({"id": None, "label": lab, "size": assigned_out[lab],
                             "notes": "On route", "source": "assigned",
-                            "available": False})
+                            "needs_dump": False, "available": False})
         except Exception:
             pass
         # 2026-10-24: unnumbered cans have label None — sorting on it
@@ -31863,6 +31972,14 @@ def dump_ticket(stop_id):
         if _ds == "going_to_dump":
             if _chained_dump and _term_dump != "none":
                 # Head/middle/tail(head|yard): one more step to deliver the empty.
+                conn.execute("UPDATE stops SET driver_status='need_box_in' WHERE id=?", (stop_id,))
+            elif _is_dump_first_delivery(_srow):
+                # 2026-11-28: a full can out of the yard. This branch USED to
+                # fall through to `not _is_pr_action` below, which is true of
+                # a Delivery, so saving the ticket marked the stop completed
+                # and the can never reached the customer -- the delivery, and
+                # its haul line, silently vanished. The customer is still
+                # ahead of him; the can is simply empty now.
                 conn.execute("UPDATE stops SET driver_status='need_box_in' WHERE id=?", (stop_id,))
             elif _chained_dump or (_is_pr_action and _is_swap_pr_dump) or not _is_pr_action:
                 # Chain tail 'none', positional swap PR, Pull, Dump, or other —

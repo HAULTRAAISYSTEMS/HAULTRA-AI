@@ -1099,6 +1099,10 @@
 }
 .yard-can:hover { background: rgba(61,220,132,.2); transform: translateY(-1px); }
 .yard-can.taken { background: rgba(255,255,255,.04); border-color: rgba(255,255,255,.12); color: var(--text-muted); cursor: default; text-decoration: line-through; }
+/* 2026-11-28: came back loaded — same purple the Fleet page uses for
+   'Full — needs dump', so the two screens agree at a glance. */
+.yard-can.needs-dump { background: rgba(199,125,255,.16); border-color: rgba(199,125,255,.55); color: #C77DFF; }
+.yard-can.needs-dump:hover { background: rgba(199,125,255,.26); }
 .yard-strip-empty { color: var(--text-muted); font-style: italic; }
 </style>
 
@@ -1310,6 +1314,10 @@
     clearTimeout(toastTimer);
     toastTimer = setTimeout(function () { t.classList.remove('show'); }, 3200);
   }
+  // 2026-11-28: exported for the same reason openStopSheet is — the yard
+  // strip lives in its own <script> block further down and cannot see into
+  // this closure. Without this the strip's calls silently do nothing.
+  window.showToast = showToast;
 
   // Monotonic id source so every card (parsed OR quick-added) has a stable,
   // collision-free id — the two lanes coexist and must never share an id.
@@ -2889,13 +2897,21 @@ function renderYardStrip() {
   wrap.innerHTML = '';
   yardInventory.forEach(function(c) {
     var el = document.createElement('span');
-    el.className = 'yard-can' + (c.available ? '' : ' taken');
+    // 2026-11-28: a can that came back loaded is in the yard too, and until
+    // now the strip could not show it at all. Marked so the boss can see at a
+    // glance which ones cannot go straight to a customer.
+    el.className = 'yard-can' + (c.available ? '' : ' taken') + (c.needs_dump ? ' needs-dump' : '');
     // 2026-10-24: some cans have no number on them — never render
     // "#null". An unnumbered yard can shows as "30yd (no #)" and
     // dispatches as a Delivery with no assigned can.
-    el.textContent = c.label ? ('#' + c.label + (c.size ? ' ' + c.size : ''))
-                             : ((c.size ? c.size : 'Can') + ' (no #)');
-    el.title = (c.available ? 'Tap to put this can on a stop' : 'Already assigned to a route')
+    el.textContent = (c.label ? ('#' + c.label + (c.size ? ' ' + c.size : ''))
+                              : ((c.size ? c.size : 'Can') + ' (no #)'))
+                     + (c.needs_dump ? ' • full' : '');
+    el.title = (c.available
+                  ? (c.needs_dump
+                       ? 'Full — needs dump. Tap to dispatch it: it goes to the dump first, then to the customer.'
+                       : 'Tap to put this can on a stop')
+                  : 'Already assigned to a route')
       + (c.source === 'route' ? ' — from route log' : '');
     if (c.available) {
       el.addEventListener('click', function() {
@@ -2904,6 +2920,19 @@ function renderYardStrip() {
         // follows the ones that can carry it out (see CAN_ACTIONS).
         if (typeof openStopSheet === 'function') {
           openStopSheet({ action: 'D', customer: '', address: '', container_size: c.size || '', assigned_can: c.label || '', dump_leg: '', return_leg: '', notes: '' }, null);
+          // 2026-11-28: a full can cannot go to a customer as it stands, and
+          // the thing that makes it dump-first is the dump site being filled
+          // in. Say so and put the cursor there, rather than letting it be
+          // dispatched as an ordinary delivery of a loaded can.
+          if (c.needs_dump) {
+            var _d = document.getElementById('sheet-dump');
+            if (_d) {
+              _d.placeholder = 'Where does it get dumped? (required — can is full)';
+              _d.classList.add('invalid');
+              try { _d.focus(); } catch (e) {}
+            }
+            if (typeof showToast === 'function') showToast('#' + (c.label || '') + ' is full — pick a dump site');
+          }
         }
       });
     }
