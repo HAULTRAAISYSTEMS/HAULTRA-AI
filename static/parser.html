@@ -1269,6 +1269,20 @@
   // Actions that are a visit, not a container job: the sheet hides size, dump
   // and return for these, and the card shows no can.
   function isShopAction(code) { return code === 'SHOP'; }
+  // 2026-11-28: which actions can carry a can OUT OF THE YARD on the truck.
+  // Reported from the yard strip: tapping a can opened the sheet as a
+  // Delivery, and switching the action made the can disappear -- "it pulls
+  // up as an D and wont let me switch to anything else". It was not locked;
+  // the can field and the commit both tested for D/YARD only, so every other
+  // action silently threw the can away. The two tests used to be written out
+  // separately, which is how they drifted. ONE list now, read by both.
+  //   D    deliver the yard can to a customer
+  //   YARD start the day loaded with it
+  //   PR   bring it to swap in while the full one is pulled
+  //   S    same, on a swap-only stop
+  // P and R take nothing out of the yard; SHOP is not a container job.
+  var CAN_ACTIONS = ['D', 'YARD', 'PR', 'S'];
+  function actionNeedsCan(code) { return CAN_ACTIONS.indexOf(code) !== -1; }
 
   var currentStops = [];
   var editMode = false;
@@ -2084,9 +2098,23 @@
     // 2026-11-14: a YARD stop picks a can too — that IS the whole stop. Without
     // it the boss could see a start-of-day yard load in the sheet with no way
     // to say, or correct, which can goes out on the truck.
-    var needsCan = (sheetAction === 'D' || sheetAction === 'YARD') && !shop;
+    // 2026-11-28: and a PR or S, which brings a yard can to swap in. See
+    // CAN_ACTIONS — commitSheet reads the same list, so the field on screen
+    // and the value that gets saved can no longer disagree.
+    var needsCan = actionNeedsCan(sheetAction) && !shop;
     field.hidden = !needsCan;
     if (!needsCan) return;
+    // 2026-11-28: remember a hand-picked can. The select is rebuilt on every
+    // action and size change, and it restores its selection from
+    // sheetAssignedCan -- which nothing wrote to until commit. So picking
+    // #3063 and then changing the action quietly put #3131 back. Bound once;
+    // the flag survives the innerHTML rebuild below because the element does.
+    if (!sel.__canBound) {
+      sel.__canBound = true;
+      sel.addEventListener('change', function () {
+        sheetAssignedCan = sel.value.trim();
+      });
+    }
     sel.innerHTML = '<option value="">Pick from yard…</option>';
     var avail = yardInventory.filter(function(c) { return c.available; });
     if (sheetSize) avail = avail.filter(function(c) { return !c.size || c.size === sheetSize; });
@@ -2184,8 +2212,10 @@
     // 2026-10-23: capture the yard can for Deliveries
     // 2026-11-14: and for a YARD load — must match renderSheetCanField above,
     // or the picker shows a can and saving silently drops it.
+    // 2026-11-28: it did drift, exactly as that comment warned. Both sides now
+    // read CAN_ACTIONS, so there is nothing left to keep in step by hand.
     var canSel = el('sheet-can');
-    sheetAssignedCan = ((sheetAction === 'D' || sheetAction === 'YARD') && canSel)
+    sheetAssignedCan = (actionNeedsCan(sheetAction) && canSel)
                         ? canSel.value.trim() : '';
     var fields = {
       source: 'manual',
@@ -2210,6 +2240,11 @@
         existing.dump_leg = fields.dump_leg;
         existing.return_leg = fields.return_leg;
         existing.notes = fields.notes;
+        // 2026-11-28: the can was the one field this loop never copied back.
+        // Editing a stop and changing the can looked like it worked -- the
+        // sheet closed, the toast said "Stop updated" -- and the old number
+        // was still on the card. Silent, so it would survive a re-read.
+        existing.assigned_can = fields.assigned_can;
       }
       closeStopSheet(false);
       renderAllCards();
@@ -2860,11 +2895,13 @@ function renderYardStrip() {
     // dispatches as a Delivery with no assigned can.
     el.textContent = c.label ? ('#' + c.label + (c.size ? ' ' + c.size : ''))
                              : ((c.size ? c.size : 'Can') + ' (no #)');
-    el.title = (c.available ? 'Tap to use on a Delivery' : 'Already assigned to a route')
+    el.title = (c.available ? 'Tap to put this can on a stop' : 'Already assigned to a route')
       + (c.source === 'route' ? ' — from route log' : '');
     if (c.available) {
       el.addEventListener('click', function() {
-        // Open the confirm sheet prefilled as a Delivery with this can
+        // Open the confirm sheet with this can attached. D is the common case
+        // and only a DEFAULT -- every action chip stays live, and the can now
+        // follows the ones that can carry it out (see CAN_ACTIONS).
         if (typeof openStopSheet === 'function') {
           openStopSheet({ action: 'D', customer: '', address: '', container_size: c.size || '', assigned_can: c.label || '', dump_leg: '', return_leg: '', notes: '' }, null);
         }
