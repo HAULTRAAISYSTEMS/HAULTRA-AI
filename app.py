@@ -19668,6 +19668,106 @@ window.cabCantDump = function(stopId, guessCan) {
         } else alert(j.error || 'Could not report.');
     }).catch(function(){ alert('Network error.'); });
 };
+// 2026-11-28: Fix This Stop. Built on demand instead of shipped in the page,
+// so a stop that cannot be edited carries none of it.
+//
+// Touch targets are 52px and the action picker is chips, not a <select>:
+// this gets used at the kerb with one hand, which is the whole reason the
+// driver is allowed to edit at all.
+//
+// Only CHANGED fields are sent. The endpoint treats an absent field as
+// "leave it alone", so posting the whole form back would make every save a
+// full overwrite and race anything the boss changed while the sheet was open.
+window.cabFixStop = function(stopId) {
+    var v = window.__cabFix || {};
+    if (!v.id) { alert('Nothing to fix on this stop.'); return; }
+    var CODES = [['P','Pull'],['D','Delivery'],['PR','Pickup and Return'],
+                 ['S','Swap'],['R','Relocate'],['YARD','Yard']];
+    var SIZES = ['10yd','15yd','20yd','30yd','40yd'];
+    var cur = { action: v.action || '', container_size: v.container_size || '' };
+    var ov = document.createElement('div');
+    ov.className = 'cabfix-ov';
+    function row(label, id, val) {
+        return '<label class="cabfix-l">' + label + '</label>' +
+               '<input class="cabfix-i" id="' + id + '" value="' +
+               String(val || '').replace(/"/g, '&quot;') + '" autocomplete="off">';
+    }
+    ov.innerHTML =
+      '<div class="cabfix-sheet" role="dialog" aria-label="Fix this stop">' +
+        '<div class="cabfix-head">Fix this stop</div>' +
+        '<label class="cabfix-l">What is this job?</label>' +
+        '<div class="cabfix-chips" id="cabfix-actions"></div>' +
+        row('Customer', 'cabfix-cust', v.customer_name) +
+        row('Address', 'cabfix-addr', v.address) +
+        '<div class="cabfix-split">' + row('City', 'cabfix-city', v.city) +
+          row('State', 'cabfix-state', v.state) + '</div>' +
+        row('Can number', 'cabfix-can', v.assigned_can) +
+        '<label class="cabfix-l">Container size</label>' +
+        '<div class="cabfix-chips" id="cabfix-sizes"></div>' +
+        '<div class="cabfix-err" id="cabfix-err" hidden></div>' +
+        '<button type="button" class="cabfix-save" id="cabfix-save">Save changes</button>' +
+        '<button type="button" class="cabfix-cancel" id="cabfix-cancel">Never mind</button>' +
+      '</div>';
+    document.body.appendChild(ov);
+    function chips(host, items, key) {
+        var h = document.getElementById(host);
+        h.innerHTML = '';
+        items.forEach(function(it) {
+            var code = (it instanceof Array) ? it[0] : it;
+            var full = (it instanceof Array) ? it[1] : it;
+            var b = document.createElement('button');
+            b.type = 'button';
+            b.className = 'cabfix-chip' + (cur[key] === full ? ' on' : '');
+            b.textContent = code;
+            b.title = full;
+            b.addEventListener('click', function() {
+                cur[key] = (cur[key] === full) ? '' : full;
+                chips(host, items, key);
+            });
+            h.appendChild(b);
+        });
+    }
+    chips('cabfix-actions', CODES, 'action');
+    chips('cabfix-sizes', SIZES, 'container_size');
+    function close() { try { document.body.removeChild(ov); } catch (e) {} }
+    document.getElementById('cabfix-cancel').addEventListener('click', close);
+    ov.addEventListener('click', function(e) { if (e.target === ov) close(); });
+    document.getElementById('cabfix-save').addEventListener('click', function() {
+        var out = {};
+        function put(key, val) { if (String(val) !== String(v[key] || '')) out[key] = val; }
+        put('customer_name', document.getElementById('cabfix-cust').value.trim());
+        put('address', document.getElementById('cabfix-addr').value.trim());
+        put('city', document.getElementById('cabfix-city').value.trim());
+        put('state', document.getElementById('cabfix-state').value.trim());
+        put('assigned_can', document.getElementById('cabfix-can').value.trim());
+        put('action', cur.action);
+        put('container_size', cur.container_size);
+        var err = document.getElementById('cabfix-err');
+        if (!Object.keys(out).length) { close(); return; }
+        if (out.address === '') {
+            err.hidden = false;
+            err.textContent = 'A stop needs an address.';
+            return;
+        }
+        var btn = this;
+        btn.disabled = true; btn.textContent = 'Saving…';
+        var csrf = (document.querySelector('meta[name="csrf-token"]')||{}).content || '';
+        fetch('/api/stops/' + stopId + '/driver-fix', {
+            method: 'POST', credentials: 'same-origin',
+            headers: {'Content-Type': 'application/json', 'X-CSRF-Token': csrf},
+            body: JSON.stringify(out)
+        }).then(function(r) { return r.json(); }).then(function(j) {
+            if (j && j.ok) { close(); location.reload(); return; }
+            btn.disabled = false; btn.textContent = 'Save changes';
+            err.hidden = false;
+            err.textContent = (j && j.error) || 'Could not save that.';
+        }).catch(function() {
+            btn.disabled = false; btn.textContent = 'Save changes';
+            err.hidden = false;
+            err.textContent = 'No signal — nothing was saved. Try again in range.';
+        });
+    });
+};
 window.closeTruckIssue = function() {
     document.getElementById('bk-overlay').hidden = true;
     document.getElementById('bk-modal').hidden = true;
@@ -20080,6 +20180,41 @@ def _cab_stop_legs(s, full_address, site_addr_by_id, dump_loc_by_name):
 #      WHAT, so no cancel ever lands without a reason attached.
 #   3. Plain form POSTs, not fetch. Same as END ROUTE — it survives a flaky
 #      connection and the service worker's replay path without special-casing.
+# 2026-11-28: Fix This Stop sheet. Sized for one hand at the kerb — 52px
+# inputs and chips, 16px text so iOS does not zoom the page on focus, and the
+# sheet scrolls rather than squeezing when the keyboard is up.
+_CAB_FIX_CSS = """
+<style>
+.cabfix-ov { position:fixed; inset:0; z-index:9000; background:rgba(0,0,0,.72);
+    display:flex; align-items:flex-end; justify-content:center; }
+.cabfix-sheet { width:100%; max-width:560px; max-height:92vh; overflow-y:auto;
+    background:#16160F; border:1px solid rgba(255,255,255,.14);
+    border-radius:18px 18px 0 0; padding:18px 16px calc(18px + env(safe-area-inset-bottom));
+    -webkit-overflow-scrolling:touch; }
+.cabfix-head { font-size:20px; font-weight:800; color:#F2F2EA; margin-bottom:14px; }
+.cabfix-l { display:block; font-size:12px; font-weight:700; letter-spacing:.5px;
+    text-transform:uppercase; color:#B8B8AE; margin:14px 0 6px; }
+.cabfix-i { width:100%; min-height:52px; font-size:16px; padding:0 14px;
+    background:rgba(255,255,255,.06); border:1px solid rgba(255,255,255,.16);
+    border-radius:12px; color:#F2F2EA; }
+.cabfix-split { display:grid; grid-template-columns:2fr 1fr; gap:10px; }
+.cabfix-split .cabfix-l { margin-top:14px; }
+.cabfix-chips { display:flex; flex-wrap:wrap; gap:8px; }
+.cabfix-chip { min-height:52px; min-width:60px; padding:0 16px; font-size:16px;
+    font-weight:800; background:rgba(255,255,255,.06); color:#B8B8AE;
+    border:1px solid rgba(255,255,255,.16); border-radius:12px; cursor:pointer; }
+.cabfix-chip.on { background:rgba(255,122,24,.18); border-color:#FF7A18; color:#FF7A18; }
+.cabfix-err { margin-top:14px; padding:10px 12px; border-radius:10px; font-size:14px;
+    background:rgba(255,90,90,.14); border:1px solid rgba(255,90,90,.45); color:#FF8A8A; }
+.cabfix-save { width:100%; min-height:54px; margin-top:18px; font-size:17px;
+    font-weight:800; background:#FF7A18; color:#16160F; border:0; border-radius:14px; }
+.cabfix-save[disabled] { opacity:.6; }
+.cabfix-cancel { width:100%; min-height:48px; margin-top:10px; font-size:15px;
+    font-weight:700; background:transparent; color:#A6A69E;
+    border:1px solid rgba(140,140,132,.4); border-radius:12px; }
+</style>
+"""
+
 _CAB_CANCEL_CSS = """
 <style>
 .cab-cancel-btn {
@@ -22287,6 +22422,30 @@ def driver_route_detail(route_id):
         _nav_onclick = f"return openNavStop(event, {_nav_pref_js}, {_full_addr_js})"
         _copy_onclick = f"copyStopAddress(this, {_full_addr_js})"
 
+    # 2026-11-28: the Fix This Stop sheet. Values are handed to the client as
+    # JSON rather than scraped back out of the card, because the card shows
+    # the ACTIVE LEG's address -- on a dump-first delivery that is the
+    # landfill, and a sheet prefilled from it would quietly rewrite the
+    # customer's address to the dump's the first time he fixed a typo.
+    # A real sheet rather than the prompt() chain the older cab handlers use:
+    # this one has six fields and an action picker, and a stack of six browser
+    # prompts in a moving truck is not something anyone would finish.
+    _fix_vals = {
+        "id": stop_id,
+        "action": (s["action"] or ""),
+        "customer_name": (s["customer_name"] or ""),
+        "address": (s["address"] or ""),
+        "city": (s["city"] or ""),
+        "state": (s["state"] or ""),
+        "zip_code": (s["zip_code"] or ""),
+        "container_size": (s["container_size"] or ""),
+        "assigned_can": (_row_get(s, "assigned_can") or ""),
+    }
+    _cab_fix_js = (
+        _CAB_FIX_CSS + '<script>window.__cabFix = ' + json.dumps(_fix_vals) + ';</script>'
+        if (s["status"] != "completed" and not stop_is_cancelled(s)) else ""
+    )
+
     # ══ Two-phase card ══════════════════════════════════════════════════════
     # Phase 1 (en route): badge, name, leg chips, big address, ONE primary
     # "Tap to Navigate", Message Boss, Arrived — fits an iPhone SE with no
@@ -22845,6 +23004,7 @@ def driver_route_detail(route_id):
         {(f'<button type="button" class="haul-dropdown-item" onclick="openShopLeg({s["id"]})"><span class="haul-di-icon">&#128295;</span><span class="haul-di-text">Shop stop on this job</span></button>') if not (_row_get(s, "shop_leg") or "") else (f'<button type="button" class="haul-dropdown-item" onclick="clearShopLeg({s["id"]})"><span class="haul-di-icon">&#128295;</span><span class="haul-di-text">Remove shop stop</span></button>')}
         {f'<button type="button" class="haul-dropdown-item" onclick="cabBlocked({s["id"]})"><span class="haul-di-icon">&#128683;</span><span class="haul-di-text">Can&#39;t Get In</span></button>' if not s["blocked_at"] else f'<button type="button" class="haul-dropdown-item" onclick="cabUnblock({s["id"]})"><span class="haul-di-icon">&#9989;</span><span class="haul-di-text">I&#39;m In — Clear</span></button>'}
         {(f'<button type="button" class="haul-dropdown-item" onclick="cabCantDump({s["id"]}, {json.dumps(_effective_can(s))})"><span class="haul-di-icon">&#9888;</span><span class="haul-di-text">Couldn&#39;t dump &mdash; landfill closed</span></button>') if (_classify_service(action_lower) in ("pull", "swap") and not (_row_get(s, "dump_deferred_at") or "")) else ""}
+        {(f'<button type="button" class="haul-dropdown-item" onclick="cabFixStop({s["id"]})"><span class="haul-di-icon">&#9999;&#65039;</span><span class="haul-di-text">Fix this stop</span></button>') if (s["status"] != "completed" and not stop_is_cancelled(s)) else ""}
         <button type="button" class="haul-dropdown-item danger" id="cab-cancel-btn"><span class="haul-di-icon">&#10005;</span><span class="haul-di-text">Cancel</span></button>
     </div>
     {nav_pref_modal_html}
@@ -23075,6 +23235,7 @@ def driver_route_detail(route_id):
 <script>{_gps_settings_js()}</script>
 <script>{_gps_capture_js()}</script>
 {_leg_switch_js}
+{_cab_fix_js}
 <script>
 // "Tap to Navigate" uses the driver's preferred maps app (default Google).
 // Long-press offers the OTHER app as a fallback — replaces the old duplicate
@@ -53467,6 +53628,149 @@ def report_blocked(stop_id):
     conn.commit()
     conn.close()
     return jsonify({"success": True})
+
+
+# Fields the cab may correct. Deliberately a short list, and deliberately a
+# LIST rather than "everything except" -- a column added to stops later must
+# be opted in here by someone thinking about it, not inherited silently.
+_DRIVER_FIXABLE = ("customer_name", "address", "city", "state", "zip_code",
+                   "container_size", "assigned_can", "action")
+
+# Steps every workflow map has. An action change re-decides what the steps
+# ARE, so driver_status has to land somewhere the new map knows about.
+_UNIVERSAL_DRIVER_STATES = ("pending", "arrived")
+
+
+@app.route("/api/stops/<int:stop_id>/driver-fix", methods=["POST"])
+@driver_required
+def driver_fix_stop(stop_id):
+    """Let the driver correct the stop in front of him (2026-11-28).
+
+    Asked for from the cab: "i need the driver to have more room to edit
+    routes ... i dont want the boss to have to go and correct every single
+    thing on the app when something gets canceled or changed durning the day".
+
+    Until now /stop/<id>/edit was @boss_required and the driver's only write
+    paths were reorder, add-stop and the exception reports -- he could add a
+    stop he invented but not fix a digit in the one he was looking at. The
+    can number especially: the boss dispatches from memory and the number
+    stencilled on the can is the truth.
+
+    THE ACTION CODE IS INCLUDED, by explicit request. Two limits on it:
+
+    Completed stops are refused. _build_invoice_lines_for_route bills off
+    _classify_service(action), so changing the action after the stop is done
+    is editing an invoice. Pending and in-progress stops -- the case he
+    actually described, a job that changes during the day -- are open.
+
+    And an action change CLAMPS driver_status. Each action has its own
+    workflow map; a driver sitting at need_box_in on a PR who switches it to
+    a Pull would land in a map with no need_box_in step, so every button
+    vanishes on a stop he is physically standing at. He keeps 'arrived' when
+    he had arrived, because that much is still true, and otherwise drops to
+    'pending'. Without this the action chip would have been a trap.
+
+    What it will NOT take, however it is spelled in the payload: price, the
+    dump site, the route, the driver. Pricing and where a load goes are
+    dispatch decisions with money attached; an allow-list rather than a
+    deny-list means a column added to stops next month is not editable from
+    the cab by accident.
+
+    Every accepted change raises an alert naming the driver and the fields,
+    so the boss can disagree with it. Fields not present in the payload are
+    left alone -- a partial POST is a correction, not a replacement.
+
+    JSON: any subset of _DRIVER_FIXABLE. Returns {"ok": true, "changed": [...]}.
+    """
+    data = request.get_json(silent=True) or request.form or {}
+    conn = get_db()
+    stop = conn.execute(
+        "SELECT s.*, r.company_id, r.id AS rid FROM stops s"
+        " JOIN routes r ON s.route_id = r.id"
+        " WHERE s.id = ? AND r.assigned_to = ? AND r.company_id = ?",
+        (stop_id, session["user_id"], cid())).fetchone()
+    if not stop:
+        conn.close()
+        return jsonify({"ok": False, "error": "stop not found"}), 404
+    if (_row_get(stop, "cancelled_at") or ""):
+        conn.close()
+        return jsonify({"ok": False, "error": "this stop is cancelled"}), 400
+    if (_row_get(stop, "status") or "") == "completed":
+        conn.close()
+        return jsonify({"ok": False, "error":
+                        "this stop is finished — ask the boss to change it, "
+                        "since it is already on the invoice"}), 400
+
+    _before = dict(stop)
+    sets, vals, changed = [], [], []
+    for _f in _DRIVER_FIXABLE:
+        if _f not in data:
+            continue                      # absent means "leave it alone"
+        _raw = data.get(_f)
+        _v = ("" if _raw is None else str(_raw)).strip()[:200]
+        if _f == "action":
+            # The cab sends a code ("PR"); stops store the long form
+            # ("Pickup and Return"), which is what _classify_service and every
+            # is_pr/is_pull test in the cab read. The boss's editor gets the
+            # long form straight from a <select>, so it never needed this --
+            # storing "PR" raw would leave a stop no workflow recognises.
+            _v = _PARSER_ACTION_MAP.get(_v.upper(), expand_abbrev(_v))
+            if _v not in _PARSER_ACTION_MAP.values():
+                conn.close()
+                return jsonify({"ok": False,
+                                "error": "%s is not an action this app knows" % _v}), 400
+        elif _f == "assigned_can":
+            _v = re.sub(r"[^0-9A-Za-z-]", "", _v)[:20]
+        elif _f in ("customer_name", "address", "city", "state", "zip_code",
+                    "container_size"):
+            _v = expand_abbrev(_v)
+        if (_before.get(_f) or "") == _v:
+            continue                      # no-op; keep it out of the alert
+        sets.append("%s=?" % _f)
+        vals.append(_v)
+        changed.append(_f)
+    if not changed:
+        conn.close()
+        return jsonify({"ok": True, "changed": []})
+
+    _action_changed = "action" in changed
+    if _action_changed:
+        _ds = (_row_get(stop, "driver_status") or "pending")
+        if _ds not in _UNIVERSAL_DRIVER_STATES:
+            _landing = "arrived" if (_row_get(stop, "arrived_at") or "").strip() else "pending"
+            sets.append("driver_status=?")
+            vals.append(_landing)
+
+    vals.append(stop_id)
+    conn.execute("UPDATE stops SET %s WHERE id=?" % ", ".join(sets), vals)
+
+    if _action_changed:
+        # The action decides swap-vs-return and what the truck is carrying
+        # afterwards, so the walk has to run again -- the boss's editor does
+        # the same thing after its own save.
+        try:
+            compute_can_flow(conn, _row_get(stop, "rid"))
+        except Exception as exc:
+            app.logger.warning("driver_fix_stop: compute_can_flow: %s", exc)
+
+    _who = (session.get("full_name") or session.get("username") or "The driver")
+    _label = (_before.get("customer_name") or _before.get("address") or "a stop")
+    _detail = "; ".join(
+        "%s: %r → %r" % (_f, (_before.get(_f) or ""), vals[changed.index(_f)])
+        for _f in changed)
+    try:
+        notify(conn, _row_get(stop, "company_id"), "DRIVER_EDIT",
+               "%s corrected %s" % (_who, _label),
+               body=_detail, actor_user_id=session["user_id"],
+               entity_type="stop", entity_id=stop_id,
+               link=url_for("edit_stop", stop_id=stop_id))
+    except Exception as exc:
+        # The correction is the point; a failed alert must not undo it.
+        app.logger.warning("driver_fix_stop: notify: %s", exc)
+
+    conn.commit()
+    conn.close()
+    return jsonify({"ok": True, "changed": changed})
 
 
 @app.route("/api/stops/<int:stop_id>/cant-dump", methods=["POST"])
